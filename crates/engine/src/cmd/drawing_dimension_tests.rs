@@ -6339,3 +6339,113 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
 }
+
+/// A section view draws each body's cut, whose edges are numbered among the cut's own, so a line
+/// picked on it is named by what it is on the model. On the tube's section through its axis, each
+/// line the cut made names the model face it lies on and its two ends as drawn, and each line seen
+/// behind the cut names its model edge, a rim. The tools then measure from those ends: the wall
+/// reads 15, the chamfer 4. A view that is no section has nothing to say.
+#[test]
+fn a_line_picked_on_a_section_is_named_by_what_it_is_on_the_model() {
+    let (mut s, top, section) = sectioned_tube(0.0);
+    let d = s.drawing("test").unwrap().clone();
+    let sheet = d.sheets[0].id;
+    let view = ids::decode(section.as_str().unwrap()).unwrap();
+    crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(0.0, 0.0), 0.1).unwrap();
+    let centre = crate::drawing_scene::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == view).map(|(.., c)| c).unwrap();
+    // At 1:1 the section is 60 wide and 40 high about its centre: each line it draws across its
+    // middle, along its top and bottom, the bore's lower rim and its walls, once.
+    let mut lines: Vec<crate::drawing_scene::LineHit> = Vec::new();
+    for k in -100..=100 {
+        let t = f64::from(k) * 0.5;
+        let across = [0.0, -20.0, 16.0, 20.0].map(|y| Vec2::new(t, y));
+        let along = [-22.5, -17.0, 17.0, 22.5].map(|x| Vec2::new(x, t));
+        for at in across.into_iter().chain(along) {
+            let Some(hit) = crate::drawing_scene::line_at(&mut s, sheet, centre + at, 0.3).unwrap() else { continue };
+            if hit.view == view && !lines.iter().any(|line| line.source == hit.source) {
+                lines.push(hit);
+            }
+        }
+    }
+    let named = |s: &Session, face: usize| s.doc.face_reference(&s.model, &EdgePick::Index { body: "Body1".into(), index: face }, &[]).unwrap().name;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let (mut made, mut behind) = (Vec::new(), 0);
+    for line in &lines {
+        let (outline, index) = match line.source {
+            solidcraft_kernel::hlr::Source::Edge { edge, .. } => (false, edge),
+            solidcraft_kernel::hlr::Source::Silhouette { face } => (true, face),
+        };
+        let pick = picked_on_section(&s, view, line.body.index, outline, index, true).unwrap_or_else(|| panic!("{:?} names nothing", line.source));
+        // A section of the design as it places its parts makes no copy of it, so a pointer resting
+        // on it reads the same.
+        assert_eq!(picked_on_section(&s, view, line.body.index, outline, index, false), Some(pick));
+        match pick.edge {
+            Some(edge) => {
+                assert_eq!(pick.face, None, "{pick:?}");
+                let rim = EdgePick::Index { body: "Body1".into(), index: edge };
+                assert!(s.doc.edge_is_round(&s.model, &rim, &[]), "a line seen behind the cut is a rim: {pick:?}");
+                assert!(!pick.whole, "the cut keeps half of each rim: {pick:?}");
+                behind += 1;
+            }
+            None => {
+                let [a, b] = pick.ends.unwrap_or_else(|| panic!("a line the cut made is straight: {pick:?}"));
+                assert!(near(a.y, 0.0) && near(b.y, 0.0), "its ends are on the cut: {pick:?}");
+                let face = named(&s, pick.face.unwrap_or_else(|| panic!("a line the cut made lies on a face: {pick:?}")));
+                let want = match (a.x.abs(), b.x.abs(), a.z, b.z) {
+                    (x, y, ..) if near(x, 30.0) && near(y, 30.0) => "F1:side",
+                    (x, y, ..) if near(x, 15.0) && near(y, 15.0) => "F2:side",
+                    (.., z, w) if near(z, 0.0) && near(w, 0.0) => "F1:bottom",
+                    (.., z, w) if near(z, 40.0) && near(w, 40.0) => "F1:top",
+                    _ => "F3:blend(F1:top|F2:side)",
+                };
+                assert_eq!(face, want, "{pick:?}");
+                made.push(pick);
+            }
+        }
+    }
+    assert_eq!(made.len(), 10, "the walls, the chamfers and the top and bottom on both sides: {made:?}");
+    assert!(behind > 0, "the rims behind the cut: {lines:?}");
+
+    // What the Dimension tool sends for them: a line's end as its point.
+    let line_at_x = |x: f64| made.iter().find(|p| p.ends.is_some_and(|[a, b]| near(a.x, x) && near(b.x, x))).and_then(|p| p.ends).unwrap();
+    let chamfer = made.iter().filter_map(|p| p.ends).find(|[a, b]| a.x > 0.0 && !near(a.x, b.x) && !near(a.z, b.z)).unwrap();
+    let point = |p: Vec3| json!({"point": [p.x, p.y, p.z]});
+    for (a, b, direction, want) in [(line_at_x(30.0)[0], line_at_x(15.0)[0], "horizontal", 15.0), (chamfer[0], chamfer[1], "vertical", 4.0)] {
+        let reply = run(&mut s, ADD, json!({"view": section, "kind": {"linear": {"a": point(a), "b": point(b), "direction": direction}}}));
+        assert!(near(reply["value"].as_f64().unwrap(), want), "{reply}");
+    }
+
+    let top = ids::decode(top.as_str().unwrap()).unwrap();
+    assert_eq!(picked_on_section(&s, top, 0, false, 0, true), None, "a view that is no section");
+}
+
+/// An edge the cut leaves whole is named whole, so the tools name it, and its corners, as on any
+/// other view: a 10 mm boss on the back of a plate, off the cut, its top edge seen behind it. A line
+/// the section can't read (of a body it has no cut of) names nothing, rather than another edge.
+#[test]
+fn an_edge_the_cut_leaves_whole_is_named_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [-20, -10, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [-5, 5, 10], "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let top =
+        run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "top", "scale": "1:1", "position_mm": [80.0, 150.0]}))["view"]
+            .clone();
+    // Its arrows keep the side the boss is on.
+    let line = json!({"kind": "full", "points": [[-40.0, 0.0], [40.0, 0.0]], "arrows": "left"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top, "line": line}))["view"].clone();
+    let view = ids::decode(section.as_str().unwrap()).unwrap();
+    crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(0.0, 0.0), 0.1).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let centre = crate::drawing_scene::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == view).map(|(.., c)| c).unwrap();
+    // The section is 40 wide and 20 high about its centre: the boss's top is 10 above it.
+    let hit = crate::drawing_scene::line_at(&mut s, sheet, centre + Vec2::new(0.0, 10.0), 0.3).unwrap().unwrap();
+    let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else { panic!("an edge: {hit:?}") };
+    let pick = picked_on_section(&s, view, hit.body.index, false, edge, true).unwrap();
+    let [a, b] = pick.ends.unwrap();
+    assert!(pick.whole && pick.edge.is_some() && (a.z - 20.0).abs() < 1e-9 && (b.z - 20.0).abs() < 1e-9, "{pick:?}");
+    let model = EdgePick::Index { body: "Plate".into(), index: pick.edge.unwrap() };
+    assert_eq!(s.doc.edge_line(&s.model, &model, &[]).map(|ends| ends.map(|p| p.z)).ok(), Some([20.0, 20.0]), "{pick:?}");
+    assert_eq!(picked_on_section(&s, view, 99, false, 0, true), Some(Default::default()), "a body it has no cut of names nothing");
+}

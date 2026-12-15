@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_section_pick.cut_circle": "This circle is where the section's cut meets a round face, not an edge of the model. Pick a circle or arc of the model."
+  },
+  "ar": {
+    "ui.drawing_section_pick.cut_circle": "هذه الدائرة حيث يلتقي قطع المقطع بوجه دائري، وليست حافة في النموذج. اختر دائرة أو قوسًا من النموذج."
+  },
+  "de": {
+    "ui.drawing_section_pick.cut_circle": "Dieser Kreis entsteht, wo der Schnitt eine runde Fläche trifft, und ist keine Kante des Modells. Wählen Sie einen Kreis oder Bogen des Modells."
+  },
+  "he": {
+    "ui.drawing_section_pick.cut_circle": "העיגול הזה נוצר במקום שבו החתך פוגש פאה עגולה, ואינו קצה של המודל. יש לבחור עיגול או קשת של המודל."
+  },
+  "ja": {
+    "ui.drawing_section_pick.cut_circle": "この円は断面の切断が丸い面と交わる所にでき、モデルのエッジではありません。モデルの円または円弧を選択してください。"
+  },
+  "ko": {
+    "ui.drawing_section_pick.cut_circle": "이 원은 단면의 절단이 둥근 면과 만나는 곳에 생긴 것으로, 모델의 모서리가 아닙니다. 모델의 원이나 호를 선택하세요."
+  },
+  "vi": {
+    "ui.drawing_section_pick.cut_circle": "Đường tròn này là nơi mặt cắt gặp một mặt tròn, không phải cạnh của mô hình. Hãy chọn một đường tròn hoặc cung của mô hình."
+  },
+  "zh": {
+    "ui.drawing_section_pick.cut_circle": "此圆是剖切面与圆形面相交处形成的，不是模型的边。请选择模型的圆或圆弧。"
+  }
+}

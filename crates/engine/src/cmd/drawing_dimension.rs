@@ -1304,6 +1304,34 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     Some(PickedOutline { round, outline, ends })
 }
 
+/// What a line picked on section view `view` is on the model, read on the session the view draws
+/// ([`crate::drawing_view::picked_on_section`]): line `index` of shown body `shown` (as
+/// [`crate::drawing_scene::LineHit`] gives them), an edge of the body's cut or, for an `outline`,
+/// a face of it. None on a view that is no section; on a section where the cut can't say (a mesh
+/// body, a cut that kept no history), nothing known, which names nothing: a section's own numbers
+/// would name another edge of the model. A view that draws a copy of the design (another
+/// configuration, a pose) is read only when `copies`: making the copy evaluates the design, which
+/// a click may do, as [`picked_outline`] does, but not a pointer resting on the sheet; without it,
+/// nothing known.
+pub fn picked_on_section(
+    s: &Session,
+    view: u64,
+    shown: usize,
+    outline: bool,
+    index: usize,
+    copies: bool,
+) -> Option<crate::drawing_view::SectionPick> {
+    let d = s.drawing(ADD).ok()?;
+    let resolved = d.resolve_view(view).ok()?;
+    resolved.cut.as_ref()?;
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    if !copies && !sessions.choice(&resolved).is_placed() {
+        return Some(crate::drawing_view::SectionPick::default());
+    }
+    let from = sessions.of_view(d, view);
+    Some(crate::drawing_view::picked_on_section(from, &resolved, shown, outline, index).unwrap_or_default())
+}
+
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
 /// `on` its sheet, draws through `at_mm` ([`picked_outline`]).
 fn cylinder_outline(

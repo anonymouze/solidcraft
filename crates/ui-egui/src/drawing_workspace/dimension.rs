@@ -127,7 +127,7 @@ struct Preview {
 /// the crash journal, an edit about to start) sees it. Its centre on paper is [`stroke_centre`]'s:
 /// it only tells which way a dimension between two centres runs.
 fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
-    let params = json!({"view": ids::encode(view), "kind": {"radial": {"edge": picked.edge()}}});
+    let params = json!({"view": ids::encode(view), "kind": {"radial": {"edge": picked.edge()?}}});
     app.session.scratch().execute(COMMAND, &params).ok()?;
     stroke_centre(&picked.stroke).map(Shape::Round)
 }
@@ -198,17 +198,24 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
         return outline_kind(picks, at);
     }
     Some(match picks {
-        [one] => match one.on_view() {
-            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
-            Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Other => return None,
+        [one] => match (one.on_view(), one.drawn_ends()) {
+            // On a section, between the ends the view draws: the cut may have shortened the edge,
+            // or made the line, and the engine finds each end as a corner or where the cut
+            // crosses an edge.
+            (Shape::Straight([a, b]), Some([start, end])) => {
+                let point = |p: cad_values::Vec3| json!({"point": [p.x, p.y, p.z], "path": one.path});
+                json!({"linear": {"a": point(start), "b": point(end), "direction": axis_name(linear_axis(a, b, at))}})
+            }
+            (Shape::Straight([a, b]), None) => json!({"length": {"edge": one.edge()?, "direction": axis_name(linear_axis(a, b, at))}}),
+            (Shape::Round(_), _) => json!({"radial": {"edge": one.edge()?}}),
+            (Shape::Other, _) => return None,
         },
         [first, second] => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
                 Some((vertex, d0, sweep)) => {
                     let t = at - vertex;
                     let other_side = !(in_sector(d0, sweep, t) || in_sector(-d0, sweep, t));
-                    json!({"angle": {"a": first.edge(), "b": second.edge(), "other_side": other_side}})
+                    json!({"angle": {"a": first.edge()?, "b": second.edge()?, "other_side": other_side}})
                 }
                 None => {
                     let dir = (a[1] - a[0]).normalized()?;
@@ -216,13 +223,13 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                 }
             },
             (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
-                json!({"linear": {"a": second.centre(), "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": second.centre()?, "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": first.centre()?, "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+                json!({"linear": {"a": first.centre()?, "b": second.centre()?, "direction": axis_name(linear_axis(c, d, at))}})
             }
             _ => return None,
         },
@@ -247,7 +254,7 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
     // engine's own reason shows.
     let of_face = |p: &Picked, part_waits: bool| {
-        let face = json!({"face": p.edge()});
+        let face = json!({"face": p.edge()?});
         match p.round {
             Some(RoundFace::Cylinder) | None => (!(part_waits && p.is_part_of_cylinder())).then(|| json!({"cylinder": face})),
             Some(RoundFace::Cone) => Some(json!({"cone": face})),
@@ -274,10 +281,10 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
                 return None;
             }
             let [side_a, side_b] = a.outline?.sides(&b.outline?)?;
-            let silhouette = |p: &Picked, side| json!({"face": p.edge(), "side": side});
+            let silhouette = |p: &Picked, side| Some(json!({"face": p.edge()?, "side": side}));
             // No direction: the engine measures square to the silhouettes. One read off the strokes would
             // be wrong in a turned view, whose strokes are turned and whose measuring isn't.
-            Some(json!({"silhouettes": {"a": silhouette(a, side_a), "b": silhouette(b, side_b)}}))
+            Some(json!({"silhouettes": {"a": silhouette(a, side_a)?, "b": silhouette(b, side_b)?}}))
         }
         _ => None,
     }
@@ -551,6 +558,26 @@ mod tests {
         app.session.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).map_err(|e| e.to_string())
     }
 
+    /// On a section the tool measures what the section draws (#24290): across the wall's two lines,
+    /// which the cut made, 15; the chamfer's line alone, pulled past its end, 4 high, between the
+    /// ends the view draws. Two lines the cut made meet at no edge of the model, so the angle
+    /// between them has nothing to name.
+    #[test]
+    fn the_lines_a_section_draws_are_dimensioned_as_drawn() {
+        use super::super::edge_pick::section_tests::{picked, sectioned_tube};
+        let (mut app, sheet, section, centre) = sectioned_tube();
+        let view = json!(ids::encode(section));
+        let outer = picked(&mut app, sheet, centre, Vec2::new(30.0, 0.0));
+        let bore = picked(&mut app, sheet, centre, Vec2::new(15.0, 0.0));
+        let chamfer = picked(&mut app, sheet, centre, Vec2::new(17.0, 18.0));
+        for (picks, at, want) in [(vec![outer, bore.clone()], Vec2::new(22.5, -30.0), 15.0), (vec![chamfer.clone()], Vec2::new(40.0, 18.0), 4.0)] {
+            let kind = kind_for(&app, &picks, centre + at).unwrap_or_else(|| panic!("nothing for {picks:?}"));
+            let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert!((added["value"].as_f64().unwrap() - want).abs() < 1e-9, "{kind}: {added}");
+        }
+        assert_eq!(kind_for(&app, &[chamfer, bore], centre + Vec2::new(10.0, 10.0)), None);
+    }
+
     /// An edge picked on a part inside a component is dimensioned.
     #[test]
     fn an_edge_of_a_part_in_a_component_can_be_dimensioned() {
@@ -566,8 +593,9 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            section: None,
         };
-        add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
+        add(&mut app, &view, json!({"length": {"edge": picked.edge().unwrap()}})).unwrap();
     }
 
     /// Two parallel edges, and a hole's rim with an edge, picked on a part inside a component are
@@ -588,6 +616,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            section: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -631,6 +660,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            section: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -683,6 +713,7 @@ mod tests {
                 outline: None,
                 round: None,
                 ends: None,
+                section: None,
             },
             Picked {
                 body: "Board".into(),
@@ -694,6 +725,7 @@ mod tests {
                 outline: None,
                 round: None,
                 ends: None,
+                section: None,
             },
         ];
         let _ = occ1;
@@ -737,6 +769,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            section: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);

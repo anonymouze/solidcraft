@@ -21,11 +21,13 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// The tool at paper point `point` of sheet `sheet`: the round edge within `band` millimetres is
-/// shaded, and a click marks its centre. A click on any other line says what to pick.
+/// shaded, and a click marks its centre. A click on any other line says what to pick, and on a
+/// circle a section's cut made, that it is no edge of the model ([`Picked::cut_circle`]).
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
+            Ok(Some((_, edge))) if edge.cut_circle() => app.set_status(tr!("ui.drawing_section_pick.cut_circle").to_owned(), true),
             Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
             Ok(None) => {}
             Err(error) => app.set_status(error, true),
@@ -45,8 +47,24 @@ fn round(app: &SolveApp, edge: &Picked) -> bool {
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves
 /// out, an exploded view) goes on the status line in the engine's words.
 fn mark(app: &mut SolveApp, view: u64, edge: &Picked) {
-    let params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": CENTRE_MARK_OVERSHOOT_MM});
+    let Some(edge) = edge.edge() else { return };
+    let params = json!({"view": ids::encode(view), "edge": edge, "overshoot_mm": CENTRE_MARK_OVERSHOOT_MM});
     if let Err(error) = app.run("drawing.center_mark.add", params) {
         app.set_status(error, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A section across the tube draws the ring its cut makes: its outer circle is round on paper
+    /// but no edge of the model, so the tool doesn't take it and says why (#24290).
+    #[test]
+    fn a_circle_a_section_cut_made_has_no_centre_to_mark() {
+        use super::super::edge_pick::section_tests::{picked, tube_cut_across};
+        let (mut app, sheet, _, centre) = tube_cut_across();
+        let outside = picked(&mut app, sheet, centre, Vec2::new(30.0, 0.0));
+        assert!(outside.cut_circle() && !round(&app, &outside), "{outside:?}");
     }
 }

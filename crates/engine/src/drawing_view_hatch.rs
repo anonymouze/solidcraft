@@ -485,6 +485,34 @@ fn traced(section: &Body) -> Option<&History> {
     section.history().filter(|h| h.operands == CUTTER + 1)
 }
 
+/// What line `index` of `section` came from in the body it cut, by the cut's history ([`traced`]):
+/// for an edge, the body's edge it is (part of), or, for an edge the cut made, the body's face it
+/// lies on, where that face meets the cutting tool's; for an `outline`, the body's face of the
+/// face it outlines. Each by its index among the body's edges or faces. None without a history,
+/// or for an index the section hasn't.
+pub(super) fn origin(section: &Body, outline: bool, index: usize) -> Option<(Option<usize>, Option<usize>)> {
+    let history = traced(section)?;
+    let of_body = |origin: FaceOrigin| match origin {
+        FaceOrigin::Face { operand: 0, face } => Some(face),
+        _ => None,
+    };
+    if outline {
+        return Some((None, history.faces.get(index)?.origins.iter().copied().find_map(of_body)));
+    }
+    let origins = &history.edges.get(index)?.origins;
+    let edge = origins.iter().find_map(|origin| match origin {
+        EdgeOrigin::Edge { operand: 0, edge } => Some(*edge),
+        _ => None,
+    });
+    let face = || {
+        origins.iter().find_map(|origin| match origin {
+            EdgeOrigin::Meet { a, b } => [a, b].into_iter().find_map(|side| side.single().and_then(of_body)),
+            EdgeOrigin::Edge { .. } => None,
+        })
+    };
+    Some((edge, if edge.is_some() { None } else { face() }))
+}
+
 /// Whether face `index` of `body` is planar, lies in `plane` (within `tol`) and faces against its
 /// normal, out of the side a section keeps.
 fn facing_out_on(body: &Body, index: usize, plane: &Plane, tol: f64) -> bool {

@@ -372,12 +372,22 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
     }
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())? else { return Ok(None) };
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(hit.view).ok()).unwrap_or(Vec2::ZERO);
-    let controls = match hit.source {
-        Source::Edge { edge, .. } => json!({"edge": {"body": hit.body.body, "index": edge, "path": hit.body.path}}),
-        Source::Silhouette { face } => {
-            let end = point - centre;
-            json!({"face": {"face": {"body": hit.body.body, "index": face, "path": hit.body.path}, "end": [end.x, end.y]}})
-        }
+    let end = point - centre;
+    let edge = |index: usize| json!({"edge": {"body": hit.body.body, "index": index, "path": hit.body.path}});
+    let face = |index: usize| json!({"face": {"face": {"body": hit.body.body, "index": index, "path": hit.body.path}, "end": [end.x, end.y]}});
+    // A section view draws each body's cut, numbered among its own: the line is named by what it is
+    // on the model, its edge or, for a line the cut made, the face it lies on. Nothing known names
+    // nothing.
+    let outline = matches!(hit.source, Source::Silhouette { .. });
+    let (Source::Edge { edge: index, .. } | Source::Silhouette { face: index }) = hit.source;
+    let controls = match solidcraft_engine::cmd::drawing_picked_on_section(&app.session, hit.view, hit.body.index, outline, index, true) {
+        Some(on_model) => match (on_model.edge, on_model.face) {
+            (Some(index), _) => edge(index),
+            (None, Some(index)) => face(index),
+            (None, None) => return Ok(None),
+        },
+        None if outline => face(index),
+        None => edge(index),
     };
     Ok(Some(Picked { view: hit.view, controls, size: false, end: Some(point) }))
 }
@@ -987,6 +997,25 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On a section a line the cut made is no edge of the model: the tool names the face it lies on
+    /// (#24290). A datum on the bore's line controls the bore, one on the bottom's line the bottom.
+    #[test]
+    fn a_line_a_section_cut_made_controls_the_face_it_lies_on() {
+        use super::super::edge_pick::section_tests::sectioned_tube;
+        use solidcraft_engine::doc::drawing::dimension::EdgePick;
+        let (mut app, sheet, section, centre) = sectioned_tube();
+        // The bore's line and the bottom's, on the section's right: 60 wide and 40 high about its centre.
+        for (at, want, letters) in [(Vec2::new(15.0, 0.0), "F2:side", "A"), (Vec2::new(22.5, -20.0), "F1:bottom", "B")] {
+            let picked = pick(&mut app, sheet, centre + at, 0.3, &[]).unwrap().unwrap();
+            let face = &picked.controls["face"]["face"];
+            let index = usize::try_from(face["index"].as_u64().unwrap_or_else(|| panic!("not a face: {}", picked.controls))).unwrap();
+            let named = EdgePick::Index { body: face["body"].as_str().unwrap().into(), index };
+            assert_eq!(app.session.doc.face_reference(&app.session.model, &named, &[]).unwrap().name, want, "{}", picked.controls);
+            let datum = json!({"view": ids::encode(section), "controls": picked.controls, "at": [60.0, at.y], "letters": letters});
+            app.run("drawing.gdt.datum.add", datum).unwrap_or_else(|e| panic!("{want}: {e}"));
+        }
+    }
 
     #[test]
     fn a_new_frame_picks_then_places_then_fills_in() {

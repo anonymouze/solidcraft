@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use cad_values::{Plane, Vec2};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
@@ -1082,6 +1082,72 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 /// which. Each body keeps its place among the state's bodies, so picking a line still finds its part.
 fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasured> {
     sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
+}
+
+/// What a line a section view draws is on the model ([`picked_on_section`]). A section draws each
+/// body's cut, whose edges and faces are numbered among the cut's own, so the tools that pick lines
+/// on a sheet name a picked line by this, never by the cut's numbers. Nothing known (the default)
+/// names nothing, so a tool refuses the line rather than name a wrong edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SectionPick {
+    /// The model edge the line is, or is part of where the cut shortened it, by its index among the
+    /// body's edges. None for an outline, and for a line the cut made.
+    pub edge: Option<usize>,
+    /// The model face: for an outline, the face it outlines; for a line the cut made, the face it
+    /// lies on, where that face meets the cut. By its index among the body's faces.
+    pub face: Option<usize>,
+    /// A straight line's two ends as the view draws it, in the design's frame: where the cut
+    /// shortened an edge, the ends it left.
+    pub ends: Option<[Vec3; 2]>,
+    /// Whether the line is its model edge whole, both its ends left by the cut: then the edge names
+    /// it, and its corners, as on any other view.
+    pub whole: bool,
+}
+
+/// What line `index` of shown body `shown` (its index among the world state's bodies) that section
+/// view `view` draws is on the model, read on `from`, the session the view draws: `index` is among
+/// the edges of the body's cut, or its faces for an `outline`. The body is cut again as
+/// [`sectioned_reusing`] cuts it, which the body remembers ([`ModelBody::section`]), so the numbers
+/// are the drawn ones, and the cut's history says where each line came from. None for a view that
+/// is no section, a body it doesn't cut (a mesh, or one with nothing on the kept side), or a cut
+/// that kept no history.
+pub fn picked_on_section(from: &Session, view: &ResolvedView, shown: usize, outline: bool, index: usize) -> Option<SectionPick> {
+    let cut = view.cut.as_ref()?;
+    let world = from.world_state().ok()?;
+    let body = world.bodies.get(shown).filter(|b| !b.body.is_mesh())?;
+    let section = if cut.line.kind().cuts_by_region() {
+        body.offset_section(&cut.line, &cut.parent)
+    } else {
+        body.section(cut.line.planes(&cut.parent).ok()?.first()?)
+    };
+    let section = section.ok()??;
+    let (edge, face) = hatch::origin(&section.body, outline, index)?;
+    let ends = if outline { None } else { straight_ends(&section.body, index) };
+    let whole = edge.is_some_and(|edge| same_ends(&section.body, index, &body.body, edge));
+    Some(SectionPick { edge, face, ends, whole })
+}
+
+/// Whether edge `cut` of `section` has the two ends of edge `edge` of `body`, read from their
+/// records: the cut left that edge whole. A cut keeps the vertices it doesn't move, so the ends
+/// are the same numbers, compared as they are.
+fn same_ends(section: &solidcraft_kernel::Body, cut: usize, body: &solidcraft_kernel::Body, edge: usize) -> bool {
+    let ends = |b: &solidcraft_kernel::Body, e: usize| {
+        b.topology().edge_vertices(e).map(|v| v.map(|v| usize::try_from(v).ok().and_then(|v| b.vertex_point(v))))
+    };
+    match (ends(section, cut), ends(body, edge)) {
+        (Some([Some(a), Some(b)]), Some([Some(c), Some(d)])) => (a == c && b == d) || (a == d && b == c),
+        _ => false,
+    }
+}
+
+/// Edge `edge` of `body`'s two ends, read from its record, when it is a line.
+fn straight_ends(body: &solidcraft_kernel::Body, edge: usize) -> Option<[Vec3; 2]> {
+    if !body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+        return None;
+    }
+    let ends = body.topology().edge_vertices(edge)?;
+    let [Some(start), Some(end)] = ends.map(|v| usize::try_from(v).ok().and_then(|v| body.vertex_point(v))) else { return None };
+    Some([start, end])
 }
 
 /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of

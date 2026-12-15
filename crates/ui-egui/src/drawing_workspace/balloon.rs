@@ -66,8 +66,9 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
 /// The tool at paper point `point` of sheet `sheet`: a click within `band` millimetres of an edge of
 /// a drawn view picks it, and the next click places the balloon with its centre there. The edge a
 /// click would pick, and the one picked, are shaded. An outline line is a curved face's, not an edge,
-/// so a balloon's leader can't end on it: the tool passes over it. An edge of the design's own body
-/// isn't shaded, and a click on one says a balloon needs a component.
+/// so a balloon's leader can't end on it: the tool passes over it, and over a line a section's cut
+/// made, which is no edge of the model either ([`edge_pick::Picked::made_by_cut`]). An edge of the
+/// design's own body isn't shaded, and a click on one says a balloon needs a component.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
     let revision = app.session.revision;
     let mut draft = app.drawing_workspace.balloon.take().filter(|d| d.sheet == sheet && d.revision == revision);
@@ -82,11 +83,11 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // A balloon numbers a part placed as a component (the engine's rule, `check_balloon`):
                 // an edge of the design's own body is refused here, in plain words, not after the
                 // second click in the engine's.
-                Ok(Some((_, edge))) if !edge.is_outline() && edge.path.is_empty() => {
+                Ok(Some((_, edge))) if takes(&edge) && edge.path.is_empty() => {
                     app.set_status(tr!("ui.drawing_balloon_tool.not_component").to_owned(), true);
                     None
                 }
-                Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),
+                Ok(hit) => hit.filter(|(_, edge)| takes(edge)).map(|(view, picked)| Draft { sheet, revision, view, picked }),
                 Err(error) => {
                     app.set_status(error, true);
                     None
@@ -94,7 +95,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             },
         };
     }
-    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline() && !edge.path.is_empty());
+    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| takes(edge) && !edge.path.is_empty());
     if let Some((_, edge)) = hovered {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
@@ -105,14 +106,20 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     app.drawing_workspace.balloon = draft;
 }
 
+/// Whether a balloon's leader can end on `edge`: an edge of the model, not an outline or a line a
+/// section's cut made.
+fn takes(edge: &edge_pick::Picked) -> bool {
+    !edge.is_outline() && !edge.made_by_cut()
+}
+
 /// Adds the balloon `draft` points, its centre at paper point `point`. A refusal (a body of the
 /// design itself, a part its view leaves out) goes on the status line in the engine's words.
 fn place(app: &mut SolveApp, draft: Draft, point: Vec2) {
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view_centre(draft.view).ok());
-    let Some(centre) = centre else { return };
+    let (Some(centre), Some(edge)) = (centre, draft.picked.edge()) else { return };
     // On paper, from the view's centre, so it moves with the view.
     let at = point - centre;
-    let params = json!({"view": ids::encode(draft.view), "edge": draft.picked.edge(), "at": [at.x, at.y]});
+    let params = json!({"view": ids::encode(draft.view), "edge": edge, "at": [at.x, at.y]});
     if let Err(error) = app.run("drawing.balloon.add", params) {
         app.set_status(error, true);
     }
@@ -196,4 +203,21 @@ pub(super) fn editor(app: &mut SolveApp, ctx: &egui::Context, selected: u64) {
 #[cfg(test)]
 pub(crate) fn number_shown(app: &SolveApp) -> Option<Option<String>> {
     app.drawing_workspace.balloon_edit.as_ref().map(|edit| edit.number.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a section a line the cut made is no edge of the model, so a leader can't end on it: the
+    /// tool passes over the wall's line, and takes the rim seen behind the cut (#24290).
+    #[test]
+    fn a_line_a_section_cut_made_is_passed_over() {
+        use super::super::edge_pick::section_tests::{picked, sectioned_tube};
+        let (mut app, sheet, _, centre) = sectioned_tube();
+        let wall = picked(&mut app, sheet, centre, Vec2::new(30.0, 0.0));
+        assert!(!takes(&wall), "{wall:?}");
+        let rim = picked(&mut app, sheet, centre, Vec2::new(0.0, 20.0));
+        assert!(takes(&rim), "{rim:?}");
+    }
 }

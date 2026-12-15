@@ -54,6 +54,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
             Ok(Some((view, hole))) if is_hole(app, &hole) => toggle(app, &mut draft, (sheet, revision, view), hole),
+            // A circle a section's cut made is no edge of the model: no hole to mark.
+            Ok(Some((_, hole))) if hole.cut_circle() => app.set_status(tr!("ui.drawing_section_pick.cut_circle").to_owned(), true),
             Ok(Some(_)) => app.set_status(tr("ui.drawing_centre_line_tool.not_round").to_owned(), true),
             Ok(None) => {}
             Err(error) => app.set_status(error, true),
@@ -129,7 +131,8 @@ pub(crate) fn apply(app: &mut SolveApp) {
         overshoot_mm(&app.session.doc, overshoot).map(|overshoot_mm| match picks.holes.as_slice() {
             [] | [_] => None,
             holes => {
-                let holes: Vec<_> = holes.iter().map(Picked::edge).collect();
+                // Each is a hole ([`is_hole`]): an edge of the model, which names it.
+                let holes: Vec<_> = holes.iter().filter_map(Picked::edge).collect();
                 Some(json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
             }
         })

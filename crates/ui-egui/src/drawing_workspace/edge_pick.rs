@@ -9,6 +9,7 @@ use solidcraft_engine::{
     doc::drawing::dimension::{EdgePick, RoundFace},
     drawing_dimension_paper::Turn,
     drawing_scene,
+    drawing_view::SectionPick,
     geom::{Seg2Geom, Vec2Geom},
 };
 use solidcraft_kernel::hlr::Source;
@@ -60,6 +61,11 @@ pub(crate) struct Picked {
     /// the outline's own length runs between their centres. None for an edge, a hover, or a face
     /// without exactly two.
     pub(super) ends: Option<[usize; 2]>,
+    /// On a section view, what the line is on the model, read at the pick
+    /// ([`solidcraft_engine::cmd::drawing_picked_on_section`]): a section draws each body's cut,
+    /// whose edges and faces are numbered among its own, so the line is named by this. None on
+    /// any other view.
+    pub(super) section: Option<SectionPick>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -121,19 +127,37 @@ pub(crate) fn shape_of(path: &[Seg2]) -> Shape {
 }
 
 impl Picked {
-    fn index(&self) -> usize {
-        match self.of {
-            Of::Edge(index) | Of::Outline(index) => index,
+    /// The model edge it is, or the model face it outlines, by its index among the body's: on a
+    /// section view, as [`Picked::section`] says; none for a line the cut made, which is neither.
+    fn index(&self) -> Option<usize> {
+        match (self.section, self.of) {
+            (Some(on_model), Of::Edge(_)) => on_model.edge,
+            (Some(on_model), Of::Outline(_)) => on_model.face,
+            (None, Of::Edge(index) | Of::Outline(index)) => Some(index),
         }
     }
 
-    /// The edge, or the outline's face: both are named by the body, the index and the path.
-    pub(crate) fn edge(&self) -> Value {
-        json!({"body": self.body, "index": self.index(), "path": self.path})
+    /// The edge, or the outline's face: both are named by the body, the index and the path. None
+    /// for a line a section's cut made, which is no edge of the model ([`Picked::made_by_cut`]).
+    pub(crate) fn edge(&self) -> Option<Value> {
+        Some(json!({"body": self.body, "index": self.index()?, "path": self.path}))
     }
 
-    pub(super) fn centre(&self) -> Value {
-        self.centre_of(self.index())
+    /// Whether it is a line a section's cut made, where the cut meets a face of the model: no
+    /// edge of the model, so a tool that takes an edge can't name it.
+    pub(crate) fn made_by_cut(&self) -> bool {
+        matches!(self.of, Of::Edge(_)) && self.section.is_some_and(|on_model| on_model.edge.is_none())
+    }
+
+    /// Whether it is a circle or an arc a section's cut made, such as where a cut across a shaft
+    /// meets its round face: round on paper, but no edge of the model, so it has no centre a tool
+    /// can name. The tools that take circles say so in words of their own.
+    pub(crate) fn cut_circle(&self) -> bool {
+        self.made_by_cut() && matches!(self.shape, Shape::Round(_))
+    }
+
+    pub(super) fn centre(&self) -> Option<Value> {
+        Some(self.centre_of(self.index()?))
     }
 
     /// The centre of edge `edge` of this pick's body, placed as this pick is.
@@ -145,7 +169,8 @@ impl Picked {
     /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
     /// engine measures but no centre to measure from.
     pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        let Some(index) = self.index() else { return false };
+        let pick = EdgePick::Index { body: self.body.clone(), index };
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
@@ -179,9 +204,15 @@ impl Picked {
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
+    /// a round edge seen edge-on (#25581). On a section view, a line the cut shortened or made gives
+    /// its end as the view draws it, a point the engine finds as a corner of the model or, on the
+    /// cut, where the cut crosses an edge: no edge of the model ends there. An edge the cut leaves
+    /// whole is named as on any other view.
     pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        if let Some([start, _]) = self.drawn_ends() {
+            return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
+        }
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index()? };
         if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
@@ -189,7 +220,15 @@ impl Picked {
         if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
             return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
         }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre()).flatten()
+    }
+
+    /// A straight line's two ends as a section view draws it, in the design's frame, when the cut
+    /// shortened its edge or made the line: what its length, and a distance from it, is measured
+    /// from, as no edge of the model ends there. None on any other view, for an edge the cut leaves
+    /// whole, which its edge names, and for a line that isn't straight.
+    pub(super) fn drawn_ends(&self) -> Option<[cad_values::Vec3; 2]> {
+        self.section.filter(|on_model| !on_model.whole).and_then(|on_model| on_model.ends)
     }
 }
 
@@ -204,6 +243,13 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),
     };
+    let (outline, index) = match of {
+        Of::Edge(index) => (false, index),
+        Of::Outline(index) => (true, index),
+    };
+    // A click reads a view of another configuration or pose on its copy of the design; a hover
+    // makes no copy, and names nothing there.
+    let section = solidcraft_engine::cmd::drawing_picked_on_section(&app.session, hit.view, hit.body.index, outline, index, draw);
     Ok(Some((
         hit.view,
         Picked {
@@ -216,6 +262,7 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
             outline: None,
             round: None,
             ends: None,
+            section,
         },
     )))
 }
@@ -225,7 +272,7 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
 /// stroke is ([`Picked::outline`]), from a point in the stroke's middle; both on the model the view
 /// draws. Read once at the click, since a hover need not know.
 pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked {
-    let Of::Outline(face) = picked.of else { return picked };
+    let (Of::Outline(_), Some(face)) = (picked.of, picked.index()) else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
@@ -278,4 +325,73 @@ pub(super) fn at_scale(at: OnScreen) -> f64 {
 #[cfg(test)]
 pub(crate) fn hovered_shape(app: &SolveApp) -> Option<Shape> {
     app.drawing_workspace.edge_hover.as_ref().and_then(|h| h.hit.as_ref().map(|(_, picked)| picked.shape))
+}
+
+/// Picks on a section view, shared by the drawing tools' tests.
+#[cfg(test)]
+pub(crate) mod section_tests {
+    use solidcraft_engine::doc::ids;
+
+    use super::*;
+
+    /// The tube of #24290 (Ø60 × 40, a Ø30 bore, the bore's top edge chamfered 4), a top view and a
+    /// full section through its axis, at 1:1: the app, the sheet, the section's id and its centre on
+    /// the sheet. The section is 60 wide and 40 high about its centre.
+    pub(crate) fn sectioned_tube() -> (SolveApp, u64, u64, Vec2) {
+        tube_cut("top", json!({"kind": "full", "points": [[-40, 0], [40, 0]], "arrows": "left"}))
+    }
+
+    /// The same tube, its front view and a full section across its axis, halfway up, at 1:1: the
+    /// section shows the ring the cut makes, Ø60 outside and Ø30 inside, about its centre.
+    pub(crate) fn tube_cut_across() -> (SolveApp, u64, u64, Vec2) {
+        // The front view's plane runs along the model's x and up its z.
+        tube_cut("front", json!({"kind": "full", "points": [[-40, 20], [40, 20]], "arrows": "left"}))
+    }
+
+    /// The tube, its base view from `named` and the section `line` cuts on it.
+    fn tube_cut(named: &str, line: Value) -> (SolveApp, u64, u64, Vec2) {
+        let mut s = solidcraft_engine_app::session();
+        for (command, params) in [
+            ("solid.cylinder", json!({"diameter": 60, "height": 40})),
+            ("solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut"})),
+            ("solid.chamfer", json!({"edges": [[-15, 0, 40]], "distance": 4})),
+            ("drawing.create", json!({})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        let base =
+            s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": named, "scale": "1:1", "position_mm": [80, 150]})).unwrap()["view"]
+                .clone();
+        let section = s.execute("drawing.view.section", &json!({"parent": base, "line": line})).unwrap()["view"].clone();
+        let section = ids::decode(section.as_str().unwrap()).unwrap();
+        let d = s.drawing("drawing.inspect").unwrap();
+        let (sheet, centre) = (d.sheets[0].id, d.view_centre(section).unwrap());
+        (SolveApp::new(s, crate::Services::default()), sheet, section, centre)
+    }
+
+    /// The line a click `at` from the section's centre picks, on paper.
+    pub(crate) fn picked(app: &mut SolveApp, sheet: u64, centre: Vec2, at: Vec2) -> Picked {
+        pick(app, sheet, centre + at, 0.3, true).unwrap().unwrap_or_else(|| panic!("no line at {at:?}")).1
+    }
+
+    /// A line picked on a section is named by what it is on the model, not by the cut's own
+    /// numbers: the wall's outer line and the bore's, which the cut made, are no edges of the
+    /// model, each on its face; the chamfer's rim, seen edge on behind the cut, is its edge.
+    #[test]
+    fn the_shared_pick_names_a_section_line_by_the_model() {
+        let (mut app, sheet, _, centre) = sectioned_tube();
+        let face_name = |app: &SolveApp, line: &Picked| {
+            let index = line.section.and_then(|on_model| on_model.face).unwrap_or_else(|| panic!("no face for {line:?}"));
+            let pick = EdgePick::Index { body: line.body.clone(), index };
+            app.session.doc.face_reference(&app.session.model, &pick, &line.path).unwrap().name
+        };
+        let outer = picked(&mut app, sheet, centre, Vec2::new(30.0, 0.0));
+        let bore = picked(&mut app, sheet, centre, Vec2::new(15.0, 0.0));
+        for (line, face) in [(&outer, "F1:side"), (&bore, "F2:side")] {
+            assert!(line.made_by_cut() && line.edge().is_none() && !line.cut_circle(), "{line:?}");
+            assert_eq!(face_name(&app, line), face);
+        }
+        let rim = picked(&mut app, sheet, centre, Vec2::new(0.0, 20.0));
+        assert!(!rim.made_by_cut() && rim.edge().is_some() && rim.has_centre(&app), "{rim:?}");
+    }
 }
